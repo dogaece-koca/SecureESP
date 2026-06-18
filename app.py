@@ -20,6 +20,8 @@ from deepface import DeepFace
 import cloudinary
 import cloudinary.uploader
 
+import eeg_auth  # EEG dogrulama kolu (yuzu destekleyen ikinci faktor)
+
 
 SECRET_KEY = os.environ.get("ESP_SECRET_KEY", "Doga_Project_Secret_Key_2026").encode()
 THRESHOLD = float(os.environ.get("ESP_THRESHOLD", "0.55"))
@@ -40,6 +42,10 @@ app = Flask(__name__)
 # Bellek-içi galeri: (id, jpg_bytes, status, person, score, time_str) — en yeni başta
 GALLERY = deque(maxlen=GALLERY_LIMIT)
 GALLERY_LOCK = threading.Lock()
+
+# EEG füzyonu: yüzün son onayladığı kişiler (person -> onay zamanı)
+LAST_FACE = {}
+FACE_WINDOW_SEC = 120  # yüz onayı bu kadar sn içinde EEG ile birleştirilebilir
 
 chroma_client = chromadb.PersistentClient(path=DB_PATH)
 collection = chroma_client.get_collection(name="faces")
@@ -121,6 +127,10 @@ def upload_file():
     status, person, score, dists = predict(img)
     server_ms = int((_t.perf_counter() - _srv_t0) * 1000)
 
+    # Yüz onaylandıysa kişiyi hatırla (EEG füzyonu için)
+    if status == "GRANTED":
+        LAST_FACE[person] = datetime.now()
+
     from urllib.parse import unquote
     filename = unquote(request.headers.get("X-Filename", ""))
     print(f"[{status}] {person} | score={score} | server_ms={server_ms} | {filename}")
@@ -148,6 +158,46 @@ def upload_file():
                      daemon=True).start()
 
     return f"ACCESS {status}", 200 if status == "GRANTED" else 403
+
+
+@app.route("/eeg", methods=["POST"])
+def eeg_verify():
+    """EEG dogrulama: yuzun tanidigi kisiyle beyin dalgasi eslesmesi (+ fuzyon)."""
+    # 1) HMAC (yuz tarafiyla ayni guvenlik)
+    raw = request.data
+    sig = request.headers.get("X-Signature")
+    calc = hmac.new(SECRET_KEY, raw, hashlib.sha256).hexdigest()
+    if not raw or not sig or not hmac.compare_digest(calc, str(sig)):
+        return "İmza Uyuşmuyor!", 403
+
+    # 2) Yuzun tanidigi kisi + ornekleme hizi
+    person = request.headers.get("X-Person", "")
+    fs = int(request.headers.get("X-FS", "250"))
+
+    # 3) Ham EEG: (kanal, ornek) float32 .npy baytlari
+    try:
+        signal = np.load(io.BytesIO(raw), allow_pickle=False)
+    except Exception:
+        return "Geçersiz EEG verisi", 400
+
+    # 4) EEG dogrula (yuzun dedigi kisiyle eslesiyor mu)
+    eeg_ok, dist = eeg_auth.verify(person, signal, fs)
+
+    # 5) FUZYON: yuz yakin zamanda onayladi mi + EEG eslesti mi
+    from datetime import timedelta
+    face_ok = person in LAST_FACE and \
+        (datetime.now() - LAST_FACE[person]) < timedelta(seconds=FACE_WINDOW_SEC)
+    final = "GRANTED" if (face_ok and eeg_ok) else "DENIED"
+    dist_str = f"{dist:.4f}" if dist is not None else "NA"
+    print(f"[EEG] person={person} eeg_ok={eeg_ok} dist={dist_str} "
+          f"face_ok={face_ok} -> {final}")
+
+    # 6) Cloudinary'e logla (yuzdeki upload_bg ile ayni desende)
+    threading.Thread(target=upload_bg,
+                     args=(raw, f"EEG_{final}_{person}_{calc[:6]}", final, dist),
+                     daemon=True).start()
+
+    return f"ACCESS {final}", 200 if final == "GRANTED" else 403
 
 
 @app.route("/photo/<pid>")
